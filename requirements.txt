@@ -1,0 +1,21 @@
+# Packages the site needs.
+# When you save a model on the main app's Predictions page (section 6), it lists the exact versions it was saved
+# with, like "scikit-learn==1.5.2". Replace the matching lines below with those, so the site prepares and
+# predicts exactly as the main app did, and add any model libraries it lists.
+streamlit>=1.45
+numpy
+pandas>=2.0
+scikit-learn>=1.2
+joblib
+openpyxl>=3.1
+geopy>=2.4
+geopandas>=1.0
+shapely>=2.0
+pyproj
+
+# Model libraries: uncomment the ones your saved models need (the save step lists them, with versions).
+# lightgbm==
+# catboost==
+# tensorflow-cpu==
+# pygam==
+# abess==
