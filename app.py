@@ -24,7 +24,7 @@ SAVED_MODELS = Path(__file__).parent / "saved_models"
 # (the file name without .joblib works too; upper/lower case doesn't matter). For example:
 #     DEFAULT_MODELS = ["Random Forest", "Lasso", "Best Subset Linear Regression"]
 # Visitors can still add or remove models. Left empty, the first MODELS_TO_START_WITH models (A to Z) are selected.
-DEFAULT_MODELS = []
+DEFAULT_MODELS = ["Best Subset Linear Regression", "Lasso Regression", "LightGBM"]
 MODELS_TO_START_WITH = 3
 
 st.set_page_config(page_title="Lease rent estimate", page_icon="🏗️", layout="wide", initial_sidebar_state="collapsed")
