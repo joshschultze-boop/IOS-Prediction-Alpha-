@@ -18,6 +18,7 @@ The site uses **no comp sheets, training data or test data**. Everything it need
 | `data/list1_2023.xlsx`, `data/list2_2023.xlsx` | Public Census metro-area (CBSA) lists, for the CBSA steps |
 | `data/tl_2025_us_primaryroads/` | Where the public Census highway shapefile goes (step 3) |
 | `tools/make_password_hash.py` | Makes the line that sets the password |
+| `tools/check_password.py` | Checks a password against that line, if signing in doesn't work |
 
 ## How a property becomes an estimate
 
@@ -25,7 +26,9 @@ The same steps as the main app's Test Data page followed by its Predictions page
 that were saved with each model:
 
 1. **Clean**: the property is typed into an empty comp sheet and the cleaning steps run (address, geocoding,
-   County, CBSA, distance to the interstate, Lease BCR, ...).
+   County, CBSA, distance to the interstate, Lease BCR, ...). County is the one typed into the form if there is
+   one; otherwise the address lookup's; otherwise the Census Bureau's free geocoder is asked which county the
+   property's coordinates are in (automatic, nothing to download).
 2. **Row rules**: Year Built above 9999 can't be estimated. A property that's missing information, is in a state
    outside the training data, or has Lease BCR above the training limit still gets an estimate, with a warning.
 3. **Preprocess**: the preprocessing steps run, without rent (dates become days since the saved start date, log
@@ -78,14 +81,14 @@ section shows any version that doesn't match.
 On your computer, in this folder:
 
 ```
-python tools/make_password_hash.py
+python3 tools/make_password_hash.py
 ```
 
 Type a password of at least 12 characters (three or four unrelated words is easy to remember and hard to guess),
 or press Enter to get a strong random one. It prints one line like:
 
 ```
-password_hash = "scrypt$16384$8$1$...$..."
+password_hash = "pbkdf2_sha256$600000$...$..."
 ```
 
 That line is what you give the site (steps 6 and 7). The password itself isn't stored anywhere, so keep it in a
@@ -134,13 +137,13 @@ Instead, the hash line goes in the app's **Secrets** on Streamlit Community Clou
 app's settings, outside the repository. Only developers of your Community Cloud workspace can open the settings;
 visitors can't. On your computer, the line goes in `.streamlit/secrets.toml`, which is never committed.
 
-The site only ever has the scrypt **hash**. A hash can't be turned back into the password, and it can't be typed
+The site only ever has the **hash**. A hash can't be turned back into the password, and it can't be typed
 in to sign in. So even someone who saw the secret couldn't use it, as long as the password is long and not a
 common one.
 
 ### Changing the password
 
-1. Run `python tools/make_password_hash.py` again.
+1. Run `python3 tools/make_password_hash.py` again.
 2. On share.streamlit.io, open the app's **Settings → Secrets**, replace the `password_hash` line, and **Save**.
 3. Open the site and sign in with the new password. If the old one still works after a minute, use **Reboot app**
    in the app's menu.
@@ -154,6 +157,16 @@ is to change it for everyone. If you need per-person access, Community Cloud can
 invite people by email (Settings → Sharing). Streamlit also supports sign-in with Google or Microsoft accounts
 (`st.login`). Either can replace, or sit in front of, this password.
 
+### If something doesn't work
+
+| What you see | What to do |
+|---|---|
+| "This site isn't set up yet: it has no password" | The `password_hash` line isn't in Secrets, or isn't at the very top (above any `[section]` line), or has curly quotes. Paste it again, **Save**, then **Reboot app**. |
+| "Wrong password." | Run `python3 tools/check_password.py`, paste the line from Secrets, and type the password. It tells you whether they go together. At sign-in, type the password, not the line. |
+| "...still missing Distance to Interstate. The highway map isn't on the site" | Add the highway shapefile (step 3). |
+| A warning "Missing County" | Neither the address lookup nor the Census geocoder found a county (one may have been down). Type the County in the form; "adams", "Adams Co." and "Adams County, CO" all become "Adams County". |
+| "Too many wrong passwords" / "Sign-in is paused" | Open the site in a new tab / wait 5 minutes. |
+
 ---
 
 ## Security: what protects what
@@ -161,7 +174,7 @@ invite people by email (Settings → Sharing). Streamlit also supports sign-in w
 | What | Protected by |
 |---|---|
 | The form and the estimates | The password. Nothing past the sign-in form is sent to the browser until it's right. Each browser tab gets 5 tries, each wrong try waits longer (1, 3, 5, 7, 9 seconds), and 30 wrong passwords across all visitors in 10 minutes pause sign-in for 5 minutes. |
-| The password | It's never stored. Only a salted scrypt hash is kept, in the app's Secrets. It's compared in constant time. |
+| The password | It's never stored. Only a salted PBKDF2-SHA256 hash (600,000 rounds) is kept, in the app's Secrets. It's compared in constant time. |
 | The code and the model files | The private GitHub repository. |
 | Error details | `.streamlit/config.toml` shows visitors a generic message. File paths and tracebacks only go to the app's logs, which only you can see. The developer menu is hidden. |
 | Model files | Loaded only from `saved_models/` in your repository. The site never accepts uploaded model files, because loading a `.joblib` file runs code from it. |

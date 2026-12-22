@@ -10,24 +10,35 @@ steps and settings saved with each model, and then through the Predictions page'
   C. Preprocess it: preprocessing/steps.py run_steps(), without rent
   D. Store it the way the Test Data page does (through a CSV), read it the way the Predictions page does, and predict
 
+County: a County typed into the form is used, written the Census way ("adams" -> "Adams County"). Otherwise
+geocoding fills it in. Nominatim sometimes returns no county (often for a consolidated city-county like Denver or
+Broomfield). Then the site asks the Census Bureau's free geocoder which county the property's latitude and
+longitude are in (no key or download needed), and cleaning runs again with that County, as if it had been typed in.
+
 Address lookups use OpenStreetMap's Nominatim service (in cleaning/functions.py). Its usage policy allows at most
 one request a second for the whole site and asks for results to be cached, so cleaning runs one property at a
 time across all visitors, and cleaned properties are remembered (CACHE_SIZE of them) while the site is running.
 """
 
+import json
+import re
 import threading
 import time
 import warnings
 from collections import OrderedDict
+from functools import lru_cache
 from importlib import metadata
 from io import BytesIO
 from pathlib import Path
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
 
 import pandas as pd
+from openpyxl import Workbook
 
 import cleaning.steps as cleaning_steps
 import preprocessing.steps as preprocessing_steps
-from cleaning.template import OPTIONAL_COLUMNS, REQUIRED_COLUMNS, blank_sheet
+from cleaning.template import ALL_TEMPLATE_COLUMNS, OPTIONAL_COLUMNS, REQUIRED_COLUMNS
 from models import saved_model
 from models.shared import read_csv_as_text
 
@@ -37,7 +48,10 @@ PROPERTY_COLUMNS = ["Sheet Row", "Street Address", "Full Address"]
 # The form asks for what the Test Data page's form asks for, without Monthly Rent (the site doesn't compare
 # with an actual rent).
 FORM_REQUIRED = {column: kind for column, kind in REQUIRED_COLUMNS.items() if column != "Monthly Rent"}
-FORM_OPTIONAL = dict(OPTIONAL_COLUMNS)
+# County is extra: optional, for when the address lookup can't find it.
+FORM_OPTIONAL = {"County": "text", **OPTIONAL_COLUMNS}
+
+
 
 # What cleaning looked up or worked out, shown under the estimate.
 LOOKED_UP = ["Full Address", "Latitude", "Longitude", "County", "CBSA", "Distance to Interstate", "Zoning", "Lease BCR"]
@@ -101,8 +115,81 @@ _last_cleaning_finished = [0.0]
 _cleaned = OrderedDict()
 
 
+def county_name(text):
+    """
+    A typed county the way the Census CBSA list and Nominatim write it, so the CBSA lookup matches it:
+    "adams" -> "Adams County", "Adams Co." -> "Adams County", "Adams County, CO" -> "Adams County",
+    "City and County of Denver" -> "Denver County". (Cleaning uppercases it afterwards, like every County.)
+    """
+    text = " ".join(str(text or "").split())
+    text = text.split(",")[0].strip()                                   # "Adams County, CO" -> "Adams County"
+    text = re.sub(r"^city and county of\s+", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"\s+(co\.?|cnty\.?|cty\.?)$", "", text, flags=re.IGNORECASE)   # "Adams Co." -> "Adams"
+    if not text:
+        return None
+    if text.islower():
+        text = " ".join(word.capitalize() for word in text.split())
+    if not re.search(r"\b(county|parish|borough|census area|municipality|city)$", text, re.IGNORECASE):
+        text += " County"
+    return text
+
+
+def _sheet_with_county():
+    """An empty comp sheet with the template headers plus County (sheet "Sheet1"), as Excel file bytes."""
+    workbook = Workbook()
+    workbook.active.title = "Sheet1"
+    workbook.active.append(ALL_TEMPLATE_COLUMNS + ["County"])
+    buffer = BytesIO()
+    workbook.save(buffer)
+    return buffer.getvalue()
+
+
+CENSUS_GEOCODER = "https://geocoding.geo.census.gov/geocoder/geographies/coordinates"
+
+
+@lru_cache(maxsize=CACHE_SIZE)
+def county_at(latitude, longitude):
+    """
+    The county ("Adams County") at a point, from the Census Bureau's geocoder, or None if it can't be found
+    (outside the US, or the service didn't answer within 10 seconds). Remembered for repeat lookups.
+    """
+    query = urlencode({"x": f"{longitude:.6f}", "y": f"{latitude:.6f}", "benchmark": "Public_AR_Current",
+                       "vintage": "Current_Current", "format": "json"})
+    request = Request(f"{CENSUS_GEOCODER}?{query}", headers={"User-Agent": "lease-rent-estimator"})
+    try:
+        with urlopen(request, timeout=10) as response:
+            geographies = json.load(response)["result"]["geographies"]
+    except Exception:
+        return None
+    # The county layer is "Counties"; its NAME is the full name ("Adams County"), BASENAME just "Adams".
+    for layer, areas in geographies.items():
+        if "count" in layer.lower() and areas:
+            return county_name(areas[0].get("NAME") or areas[0].get("BASENAME"))
+    return None
+
+
 def clean_property(entry, cleaning_choices, cleaning_settings):
-    """(cleaned comp sheet as Excel bytes, cleaning report) for one typed-in property."""
+    """
+    (cleaned comp sheet as Excel bytes, cleaning report) for one typed-in property. If cleaning leaves County blank
+    but finds coordinates, County comes from the Census geocoder and cleaning runs again with it.
+    """
+    entry = {**entry, "County": county_name(entry.get("County"))}
+    cleaned_bytes, report = _clean(entry, cleaning_choices, cleaning_settings)
+    if entry["County"] is None:
+        row = pd.read_excel(BytesIO(cleaned_bytes), sheet_name="Sheet1").iloc[0]
+        latitude, longitude = (pd.to_numeric(row.get(name), errors="coerce") for name in ("Latitude", "Longitude"))
+        if pd.isna(row.get("County")) and pd.notna(latitude) and pd.notna(longitude):
+            county = county_at(round(float(latitude), 6), round(float(longitude), 6))
+            if county:
+                with_county = {**entry, "County": county, "Latitude": float(latitude), "Longitude": float(longitude)}
+                cleaned_bytes, report = _clean(with_county, cleaning_choices, cleaning_settings)
+                report = report + [("ℹ️", "County from the Census geocoder",
+                                    f"The address lookup returned no county, so {county} came from the Census "
+                                    "Bureau's geocoder, using the latitude and longitude.")]
+    return cleaned_bytes, report
+
+
+def _clean(entry, cleaning_choices, cleaning_settings):
     key = repr((sorted(entry.items()), list(cleaning_choices), sorted(cleaning_settings.items())))
     with _cleaning_lock:
         if key in _cleaned:
@@ -111,7 +198,7 @@ def clean_property(entry, cleaning_choices, cleaning_settings):
         # At least a second since the last property's lookups, so the site never sends Nominatim more than one a second.
         time.sleep(max(0.0, 1.0 - (time.time() - _last_cleaning_finished[0])))
         try:
-            cleaned = cleaning_steps.clean_excel(blank_sheet(), "Sheet1", [entry], cleaning_choices, cleaning_settings)
+            cleaned = cleaning_steps.clean_excel(_sheet_with_county(), "Sheet1", [entry], cleaning_choices, cleaning_settings)
         finally:
             _last_cleaning_finished[0] = time.time()
         _cleaned[key] = cleaned
@@ -137,8 +224,14 @@ def prepare_property(entry, recipe, row_checks):
     cleaned = cleaned.loc[~cleaned.drop(columns="Sheet Row").isna().all(axis=1)]
     data, missing = preprocessing_steps.select_model_columns(cleaned, has_rent=False, extra_columns=PROPERTY_COLUMNS)
     if missing:
-        raise CantEstimate("After cleaning, the property is still missing " + ", ".join(missing)
-                           + ". Some lookups may not have finished; see Processing steps below.")
+        hints = []
+        if "Distance to Interstate" in missing and not cleaning_steps.HIGHWAY_FILE.exists():
+            hints.append("The highway map isn't on the site: add the tl_2025_us_primaryroads files to "
+                         "data/tl_2025_us_primaryroads/ (see README.md, step 3).")
+        if "CBSA" in missing and not (cleaning_steps.CBSA_FILE_CITY.exists() and cleaning_steps.CBSA_FILE_COUNTY.exists()):
+            hints.append("The Census CBSA lists (data/list1_2023.xlsx, data/list2_2023.xlsx) aren't on the site.")
+        raise CantEstimate("After cleaning, the property is still missing " + ", ".join(missing) + ". "
+                           + (" ".join(hints) if hints else "Some lookups may not have finished; see Processing steps below."))
 
     # B. Row rules: Year Built above 9999 is always removed; the rest become notes.
     problems = preprocessing_steps.find_row_problems(data, row_checks["states_to_keep"], row_checks["lease_bcr_maximum"])
