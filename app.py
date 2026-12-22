@@ -19,7 +19,13 @@ from cleaning.template import _entry_boxes   # the main app's entry-form boxes, 
 
 TITLE = "🏗️ Lease rent estimate"
 SAVED_MODELS = Path(__file__).parent / "saved_models"
-MODELS_TO_START_WITH = 2
+
+# The models selected when the page opens, by name: the "Name shown on the site" you typed when saving the model
+# (the file name without .joblib works too; upper/lower case doesn't matter). For example:
+#     DEFAULT_MODELS = ["Random Forest", "Lasso", "Best Subset Linear Regression"]
+# Visitors can still add or remove models. Left empty, the first MODELS_TO_START_WITH models (A to Z) are selected.
+DEFAULT_MODELS = []
+MODELS_TO_START_WITH = 3
 
 st.set_page_config(page_title="Lease rent estimate", page_icon="🏗️", layout="wide", initial_sidebar_state="collapsed")
 auth.require_password(TITLE)   # nothing below runs until the right password is entered
@@ -49,8 +55,10 @@ def shown(column, value):
     return f"{number:.6f}" if column in ("Latitude", "Longitude") else f"{number:g}"
 
 
-def show_models_info(models):
+def show_models_info(models, not_found=()):
     with st.expander("About the models"):
+        for name in not_found:
+            st.warning(f"DEFAULT_MODELS in app.py names \"{name}\", but no saved model has that name.")
         for model in models:
             bundle = model["bundle"]
             if bundle is None:
@@ -79,14 +87,33 @@ if not usable:
     show_models_info(models)
     st.stop()
 
-names = [model["bundle"]["name"] for model in usable]
-if len(usable) > MODELS_TO_START_WITH:
-    chosen_names = st.multiselect("Models", names, default=names[:MODELS_TO_START_WITH])
+
+# Each model's label: the name shown on the site (with the file name added if two models share a name).
+labels = {}
+for model in usable:
+    label = model["bundle"]["name"]
+    labels[f"{label} ({model['file']})" if label in labels else label] = model
+
+
+def find_label(name):
+    wanted = str(name).strip().lower().removesuffix(".joblib")
+    return next((label for label, model in labels.items()
+                 if wanted in (label.lower(), model["bundle"]["name"].lower(), Path(model["file"]).stem.lower())), None)
+
+
+defaults = list(dict.fromkeys(label for label in map(find_label, DEFAULT_MODELS) if label))
+not_found = [name for name in DEFAULT_MODELS if find_label(name) is None]
+if not defaults:
+    defaults = list(labels)[:MODELS_TO_START_WITH]
+if len(labels) > len(defaults):
+    chosen_labels = st.multiselect("Models", list(labels), default=defaults)
 else:
-    chosen_names = names
-chosen = [model["bundle"] for model in usable if model["bundle"]["name"] in chosen_names]
+    chosen_labels = defaults
+chosen = [labels[label]["bundle"] for label in chosen_labels]
+names = [bundle["name"] for bundle in chosen]
 st.write("Enter a property to estimate its monthly rent"
-         + (f" with {' and '.join(chosen_names)}." if len(chosen_names) <= 3 else "."))
+         + (" with " + (names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]) + "."
+            if 0 < len(names) <= 4 else "."))
 
 
 # --- The property ---
@@ -153,7 +180,7 @@ if estimate:
             cleaning_steps.show_report(prepared["cleaning_report"])
             preprocessing_steps.show_report(prepared["preprocessing_report"])
 
-show_models_info(models)
+show_models_info(models, not_found)
 st.caption("Estimates come from statistical models and are not appraisals. Address lookups by Nominatim, "
            "© OpenStreetMap contributors (openstreetmap.org/copyright). Metro areas from U.S. Census Bureau "
            "delineation files; roads from Census TIGER/Line.")
